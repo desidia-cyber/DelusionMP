@@ -257,9 +257,12 @@ namespace DelusionMP.Game
             catch { _file = null; }
         }
 
+        private static readonly object _fileLock = new object();
+
+        // Written from the main thread and the Steam thread: StreamWriter is not thread-safe.
         private static void File(string level, string m)
         {
-            try { _file?.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {level} {m}"); } catch { }
+            try { lock (_fileLock) _file?.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {level} {m}"); } catch { }
         }
 
         internal static void Info(string m) { _src?.LogInfo(m); File("INF", m); }

@@ -63,8 +63,38 @@ namespace DelusionMP.Net
         private float _nextRejoinHint;
         private uint _peerNonce;
 
-        private readonly Dictionary<ushort, (byte[] data, float lastSent, int tries)> _pending =
-            new Dictionary<ushort, (byte[], float, int)>();
+        // Reliable packets awaiting an ack, keyed by their current datagram sequence. A
+        // retransmit is re-stamped with a fresh sequence (and the current ack state), so it
+        // always lands inside the receiver's 32-packet ack window; relSeq lets the peer's
+        // cumulative RelAck release it too.
+        private readonly Dictionary<ushort, (byte[] data, float lastSent, int tries, ushort relSeq)> _pending =
+            new Dictionary<ushort, (byte[], float, int, ushort)>();
+        private ushort _peerRelAck;          // last cumulative ack processed (this channel)
+        private int _retransmits, _relAckReleased, _deliverFaults;
+
+        /// <summary>Channel epoch both ends agree on: the client's nonce.</summary>
+        private ushort ChannelEpoch => (ushort)(Role == SessionRole.Host ? _peerNonce : _localNonce);
+
+        public string NetStats =>
+            $"pending={_pending.Count} relOut={_relOut} relIn={_relIn} relBuffer={_relBuffer.Count} " +
+            $"reassembly={_reassembly.Count} retransmits={_retransmits} relAckReleased={_relAckReleased} " +
+            $"deliverFaults={_deliverFaults} simDropped={SimDropped} handshake={_handshakeComplete}";
+
+        // ---------------- test-only network simulation (rig) ----------------
+        /// <summary>Drop the next N outgoing datagrams of SimDropKind (any kind when null).</summary>
+        public static int SimDropNext;
+        public static PacketKind? SimDropKind;
+        /// <summary>Random outgoing loss, 0..1 (applies to retransmits too).</summary>
+        public static float SimLoss;
+        public static int SimDropped;
+        private static readonly Random _simRng = new Random();
+
+        private void TransportSend(byte[] dg, PacketKind kind)
+        {
+            if (SimDropNext > 0 && (SimDropKind == null || SimDropKind == kind)) { SimDropNext--; SimDropped++; return; }
+            if (SimLoss > 0f && _simRng.NextDouble() < SimLoss) { SimDropped++; return; }
+            Transport.Send(dg);
+        }
         private readonly EventJournal _journal = new EventJournal();
 
         private bool _handshakeComplete;
@@ -96,6 +126,9 @@ namespace DelusionMP.Net
         {
             try { SendReliable(PacketKind.Bye, Array.Empty<byte>()); } catch { }
             Transport?.Close();
+            // A rejoin is a new channel. With the old epoch, a host that missed the Bye would
+            // take the next Hello for a repeat and keep its old reliable sequence numbers.
+            if (Role == SessionRole.Client) _localNonce = (uint)_rng.Next() | 1u;
             Role = SessionRole.None;
             _handshakeComplete = false;
             ResetReliable();
@@ -125,6 +158,18 @@ namespace DelusionMP.Net
             _reassembly.Clear();
             _relOut = 0;
             _relIn = 0;
+            _peerRelAck = 0;
+            // The ack window belongs to the channel too: a restarted peer's sequence numbers
+            // start anywhere, and a stale "newest seen" would leave them unacked for ~32k packets.
+            _seenAny = false;
+            _lastSeenSeq = 0;
+            _ackBits = 0;
+            // Anything held for "once we are in the world" came over the old channel.
+            _deferredFacts = null;
+            _snapshotDeferred = false;
+            FactSync.DropDeferredRequests();
+            _mismatchStreak = 0;
+            _mismatchBackoff = 5f;
         }
 
         private void OnHello(byte[] payload)
@@ -138,12 +183,12 @@ namespace DelusionMP.Net
 
             if (ver != Proto.Version)
             {
-                Fail($"protocol mismatch: host {ver}, us {Proto.Version}");
+                Fail($"protocol mismatch: partner {ver}, us {Proto.Version}");
                 return;
             }
             if (modVer != PluginInfo.Version)
             {
-                Fail($"mod version mismatch: host {modVer}, us {PluginInfo.Version}");
+                Fail($"mod version mismatch: partner {modVer}, us {PluginInfo.Version}");
                 return;
             }
             if (build != BuildInfo.GameAssemblyHash)
@@ -212,6 +257,17 @@ namespace DelusionMP.Net
                 try { UI.CoopNotifications.Show("Co-op: " + reason + ". Both players need the same DelusionMP package.", UI.ToastKind.Error, 7.5f); } catch { }
                 try { global::DelusionNote.Instance?.StartNewNote(null, "Co-op: " + reason + ". Both players need the same DelusionMP package.", false); } catch { }
             }
+            if (Role == SessionRole.Host)
+            {
+                // A mismatched client must not end the hosted session: refuse it (so it
+                // shows the reason) and keep accepting.
+                var w = new Writer();
+                w.U16(Proto.Version).Str(PluginInfo.Version).Str(BuildInfo.GameAssemblyHash).Str("");
+                w.U8(0); // refused
+                w.I32(0);
+                SendRaw(PacketKind.Welcome, w.ToArray(), reliable: false);
+                return;
+            }
             Close();
         }
 
@@ -243,8 +299,10 @@ namespace DelusionMP.Net
                 payload = framed;
             }
 
+            ushort relSeq = reliable ? (ushort)(_relOut - 1) : (ushort)0;
             ushort seq = _nextSeq++;
             byte flags = reliable ? Proto.FlagReliable : (byte)0;
+            if (_handshakeComplete) flags |= Proto.FlagRelAck;
             var h = new Header
             {
                 Version = Proto.Version,
@@ -254,14 +312,16 @@ namespace DelusionMP.Net
                 Ack = _lastSeenSeq,
                 AckBits = _ackBits,
                 PayloadLen = (ushort)payload.Length,
+                RelAck = _relIn,
+                Epoch = ChannelEpoch,
             };
             var dg = new byte[Proto.HeaderLen + payload.Length];
             var hb = h.Encode();
             Buffer.BlockCopy(hb, 0, dg, 0, Proto.HeaderLen);
             Buffer.BlockCopy(payload, 0, dg, Proto.HeaderLen, payload.Length);
-            Transport.Send(dg);
+            TransportSend(dg, kind);
 
-            if (reliable) _pending[seq] = (dg, UnityEngine.Time.realtimeSinceStartup, 1);
+            if (reliable) _pending[seq] = (dg, UnityEngine.Time.realtimeSinceStartup, 1, relSeq);
         }
 
         // ---------------- receiving ----------------
@@ -294,7 +354,6 @@ namespace DelusionMP.Net
         public void Pump()
         {
             if (Transport == null || !Transport.IsOpen) return;
-            CheckPeerLost();
             if (_deferredFacts != null && Role == SessionRole.Client && GameRefs.InWorld)
             {
                 var f = _deferredFacts; _deferredFacts = null;
@@ -312,19 +371,47 @@ namespace DelusionMP.Net
             {
                 var dg = Transport.Poll();
                 if (dg == null) break;
-                Handle(dg);
+                try { Handle(dg); }
+                catch (Exception e) { Log.Warn("net: datagram handling failed: " + e.Message); }
+                if (Transport == null || !Transport.IsOpen) return;   // a handler closed the session
             }
+            // After the drain: a long local stall (loading) queued the peer's packets; they
+            // prove it is alive, so checking before reading them dropped healthy channels.
+            CheckPeerLost();
+            SweepReassembly();
             RetransmitTick();
+        }
+
+        private float _lastVersionNote = -100f;
+
+        /// <summary>A peer on another wire version cannot even be parsed past the version
+        /// field; tell the player instead of failing silently.</summary>
+        private bool CheckWireVersion(byte[] dg)
+        {
+            if (dg.Length < 7) return false;
+            for (int i = 0; i < 4; i++) if (dg[i] != Proto.Magic[i]) return false;
+            ushort ver = (ushort)(dg[4] | (dg[5] << 8));
+            if (ver == Proto.Version) return true;
+            var kind = (PacketKind)dg[6];
+            float now = UnityEngine.Time.realtimeSinceStartup;
+            if ((kind == PacketKind.Hello || kind == PacketKind.Welcome) && now - _lastVersionNote > 15f)
+            {
+                _lastVersionNote = now;
+                string msg = $"Co-op: your partner runs a different DelusionMP version (protocol {ver}, ours {Proto.Version}). Both players need the same DelusionMP package.";
+                Log.Error(msg);
+                try { UI.CoopNotifications.Show(msg, UI.ToastKind.Error, 7.5f); } catch { }
+            }
+            return false;
         }
 
         private void Handle(byte[] datagram)
         {
+            if (!CheckWireVersion(datagram)) return;
             if (!Header.TryDecode(datagram, out var h))
             {
                 Log.Debug("malformed datagram");
                 return;
             }
-            if (h.Version != Proto.Version) return;
             _lastHeardAt = UnityEngine.Time.realtimeSinceStartup;
 
             // One side dropped the channel but the other still sends on it: sequence numbers
@@ -346,6 +433,13 @@ namespace DelusionMP.Net
                 SendRaw(PacketKind.Rejoin, Array.Empty<byte>(), reliable: false);
             }
 
+            bool reliable = h.HasFlag(Proto.FlagReliable);
+            // Reliable packets are neither acked nor kept before our channel is up: acking
+            // one we then drop (a Welcome lost or overtaken by the snapshot behind it) told
+            // the sender it was delivered, and the ordered channel waited for it forever.
+            // Unacked, it is retransmitted until the handshake completes.
+            if (reliable && !_handshakeComplete) return;
+
             // ack bookkeeping (16-bit sequence, wrap-aware)
             short d = (short)(h.Seq - _lastSeenSeq);
             if (!_seenAny || d > 0)
@@ -364,17 +458,21 @@ namespace DelusionMP.Net
             if (h.AckBits != 0)
                 for (int i = 0; i < 32; i++)
                     if ((h.AckBits & (1u << i)) != 0) _pending.Remove((ushort)(h.Ack - i));
+            // Cumulative ack of the ordered channel: releases everything the peer delivered,
+            // however far it fell outside the 32-packet window (bursts, stalls, lost acks).
+            if (h.HasFlag(Proto.FlagRelAck) && _handshakeComplete && h.Epoch == ChannelEpoch)
+                ReleaseThrough(h.RelAck);
 
             var payload = new byte[h.PayloadLen];
             Buffer.BlockCopy(datagram, Proto.HeaderLen, payload, 0, h.PayloadLen);
 
-            if (!h.HasFlag(Proto.FlagReliable))
+            if (!reliable)
             {
-                Deliver(h.Kind, payload);
+                SafeDeliver(h.Kind, payload);
                 return;
             }
 
-            if (!_handshakeComplete || payload.Length < 2) return;
+            if (payload.Length < 2) return;
             ushort rs = (ushort)(payload[0] | (payload[1] << 8));
             var body = new byte[payload.Length - 2];
             Buffer.BlockCopy(payload, 2, body, 0, body.Length);
@@ -387,13 +485,41 @@ namespace DelusionMP.Net
                 return;                                  // wait for the gap to fill
             }
             _relIn++;
-            Deliver(h.Kind, body);
-            while (_relBuffer.TryGetValue(_relIn, out var next))
+            SafeDeliver(h.Kind, body);
+            while (_handshakeComplete && _relBuffer.TryGetValue(_relIn, out var next))
             {
                 _relBuffer.Remove(_relIn);
                 _relIn++;
-                Deliver(next.kind, next.payload);
+                SafeDeliver(next.kind, next.payload);
             }
+        }
+
+        /// <summary>The ordered sequence is already consumed when a handler runs: a handler
+        /// that throws must not abort the drain (the buffered packets behind it would never
+        /// be delivered, though the peer was told they were).</summary>
+        private void SafeDeliver(PacketKind kind, byte[] payload)
+        {
+            try { Deliver(kind, payload); }
+            catch (Exception e)
+            {
+                _deliverFaults++;
+                Log.Warn($"net: {kind} handler failed: {e.GetType().Name}: {e.Message}");
+            }
+        }
+
+        private void ReleaseThrough(ushort relAck)
+        {
+            if (relAck == _peerRelAck) return;
+            // Never beyond what we have sent (a stale ack from an older channel).
+            if ((short)(relAck - _relOut) > 0) return;
+            if ((short)(relAck - _peerRelAck) < 0) return;   // older than one already processed
+            _peerRelAck = relAck;
+            List<ushort> done = null;
+            foreach (var kv in _pending)
+                if ((short)(kv.Value.relSeq - relAck) < 0) (done ??= new List<ushort>()).Add(kv.Key);
+            if (done == null) return;
+            foreach (var k in done) _pending.Remove(k);
+            _relAckReleased += done.Count;
         }
 
         private void Deliver(PacketKind kind, byte[] payload)
@@ -409,7 +535,8 @@ namespace DelusionMP.Net
                 case PacketKind.Hello: OnHello(payload); break;
                 case PacketKind.Welcome: OnWelcome(payload); break;
                 case PacketKind.Ping: SendRaw(PacketKind.Pong, payload, false); ReplyPing(payload); break;
-                case PacketKind.Pong: ReplyPing(payload); break;
+                // A Pong echoes our own ping (our own fingerprint): nothing to compare.
+                case PacketKind.Pong: break;
 
                 case PacketKind.FactDelta: FactSync.ApplyDelta(payload); break;
                 case PacketKind.QuestState: QuestSync.Apply(payload); break;
@@ -444,7 +571,13 @@ namespace DelusionMP.Net
                 case PacketKind.Snapshot: ApplySnapshot(payload); break;
                 case PacketKind.ResyncRequest: OnResyncRequest(payload); break;
                 case PacketKind.DesyncReport: OnDesyncReport(payload); break;
-                case PacketKind.Bye: Log.Info("peer left"); Close(); break;
+                case PacketKind.Bye:
+                    Log.Info("peer left");
+                    // A leaving client must not end the hosted session: forget its channel
+                    // and keep accepting (it, or someone else, may join again).
+                    if (Role == SessionRole.Host) { DropChannel(); PlayerSync.DestroyPuppet(); }
+                    else Close();
+                    break;
                 default: Log.Debug($"unhandled {kind}"); break;
             }
         }
@@ -461,7 +594,7 @@ namespace DelusionMP.Net
             public int Total;
             public byte[][] Parts;
             public int Have;
-            public float StartedAt;
+            public float LastAt;
         }
 
         private readonly Dictionary<ushort, Reassembly> _reassembly =
@@ -469,6 +602,19 @@ namespace DelusionMP.Net
         private ushort _nextFragId = 1;
 
         public void SendReliableLarge(PacketKind kind, byte[] payload) => SendFragmented(kind, payload);
+
+        private float _nextReassemblySweep;
+
+        private void SweepReassembly()
+        {
+            if (_reassembly.Count == 0) return;
+            float now = UnityEngine.Time.realtimeSinceStartup;
+            if (now < _nextReassemblySweep) return;
+            _nextReassemblySweep = now + 5f;
+            List<ushort> dead = null;
+            foreach (var kv in _reassembly) if (now - kv.Value.LastAt > 120f) (dead ??= new List<ushort>()).Add(kv.Key);
+            if (dead != null) foreach (var k in dead) { _reassembly.Remove(k); Log.Warn($"net: fragment set {k} abandoned (idle 120 s)"); }
+        }
 
         /// <summary>Reliable send of any size: split into Fragment packets past one datagram.</summary>
         internal void SendFragmented(PacketKind kind, byte[] payload)
@@ -511,14 +657,15 @@ namespace DelusionMP.Net
                     Kind = inner,
                     Total = total,
                     Parts = new byte[total][],
-                    StartedAt = UnityEngine.Time.realtimeSinceStartup,
                 };
                 _reassembly[id] = re;
             }
+            if (re.Total != total || index >= re.Parts.Length) return;
+            re.LastAt = UnityEngine.Time.realtimeSinceStartup;
             if (re.Parts[index] == null) { re.Parts[index] = part; re.Have++; }
-
-            // Drop abandoned partials.
-            if (UnityEngine.Time.realtimeSinceStartup - re.StartedAt > 20f) { _reassembly.Remove(id); return; }
+            // The ordered channel delivers every part eventually, however slowly: a partial
+            // is never dropped for its age (that lost the parts already received and left the
+            // rest to start an orphan). Idle partials are swept in Pump.
             if (re.Have < re.Total) return;
 
             int size = 0;
@@ -545,16 +692,26 @@ namespace DelusionMP.Net
                 var r = new Reader(payload);
                 uint sentAt = (uint)r.I32();
                 string fp = r.Str();
-                if (Role == SessionRole.Host && !string.IsNullOrEmpty(fp) && fp != FactSync.Fingerprint())
+                if (Role != SessionRole.Host || string.IsNullOrEmpty(fp) || !GameRefs.InWorld) return;
+                if (fp == FactSync.Fingerprint())
                 {
-                    // Rate-limit: a peer that legitimately carries local-only facts would
-                    // otherwise make every ping trigger a snapshot.
-                    float now2 = UnityEngine.Time.realtimeSinceStartup;
-                    if (now2 - _lastSnapshotAt < 5f) return;
-                    _lastSnapshotAt = now2;
-                    Log.Warn("fact fingerprint mismatch - sending snapshot");
-                    SendWorldSnapshot();
+                    _mismatchStreak = 0;
+                    _mismatchBackoff = 5f;
+                    return;
                 }
+                // One mismatch is usually a fact change still in flight (the ping overtook the
+                // delta): act on a second one in a row. Only the fact map is repaired here -
+                // the full join (world table, scripted-scene replay, region reload) is for
+                // joins and explicit resyncs, not drift every few seconds. A mismatch that the
+                // repair cannot clear (a key one side treats as personal) backs off to a
+                // minute instead of re-sending every 5 s.
+                if (++_mismatchStreak < 2) return;
+                float now2 = UnityEngine.Time.realtimeSinceStartup;
+                if (now2 - _lastSnapshotAt < _mismatchBackoff) return;
+                _lastSnapshotAt = now2;
+                Log.Warn($"fact fingerprint mismatch - sending fact snapshot (next repair no sooner than {Math.Min(_mismatchBackoff * 2f, 60f):F0} s)");
+                _mismatchBackoff = Math.Min(_mismatchBackoff * 2f, 60f);
+                SendFactSnapshot();
             }
             catch { }
         }
@@ -575,6 +732,31 @@ namespace DelusionMP.Net
                 return;
             }
             _snapshotDeferred = false;
+            var (bools, ints, bytes) = SendFactSnapshotCore();
+
+            SendFragmented(PacketKind.QuestState, QuestSync.CaptureJournal());
+            ClockSync.ForceResend();   // the clock is sent on change only; a joiner needs it now
+            WorldEventsSync.SendJoinState();
+            CutsceneSync.SendJoinState();
+            ScriptedScenesSync.SendJoinState();
+            JoinSync.SendHostTruth(this);
+            RulesSync.Send(this);
+            Log.Info($"world snapshot sent: {bools} bools, {ints} ints ({bytes} B)");
+        }
+
+        private int _mismatchStreak;
+        private float _mismatchBackoff = 5f;
+
+        /// <summary>Host: drift repair - the shared fact map only.</summary>
+        private void SendFactSnapshot()
+        {
+            if (!GameRefs.InWorld) return;
+            var (bools, ints, bytes) = SendFactSnapshotCore();
+            Log.Info($"fact snapshot sent: {bools} bools, {ints} ints ({bytes} B)");
+        }
+
+        private (int bools, int ints, int bytes) SendFactSnapshotCore()
+        {
             var (bools, ints) = FactSync.CaptureShared();
             var w = new Writer();
             w.U8(0); // snapshot section: facts
@@ -583,14 +765,7 @@ namespace DelusionMP.Net
             w.U16((ushort)Math.Min(ints.Count, ushort.MaxValue));
             foreach (var kv in ints) w.Str(kv.Key).I32(kv.Value);
             SendFragmented(PacketKind.Snapshot, w.ToArray());
-
-            SendFragmented(PacketKind.QuestState, QuestSync.CaptureJournal());
-            WorldEventsSync.SendJoinState();
-            CutsceneSync.SendJoinState();
-            ScriptedScenesSync.SendJoinState();
-            JoinSync.SendHostTruth(this);
-            RulesSync.Send(this);
-            Log.Info($"world snapshot sent: {bools.Count} bools, {ints.Count} ints ({w.Length} B)");
+            return (bools.Count, ints.Count, w.Length);
         }
 
         private void ApplySnapshot(byte[] payload)
@@ -643,21 +818,42 @@ namespace DelusionMP.Net
         {
             if (_pending.Count == 0) return;
             float now = UnityEngine.Time.realtimeSinceStartup;
-            List<ushort> drop = null;
+            List<ushort> due = null;
             foreach (var kv in _pending)
             {
                 var e = kv.Value;
                 // Back off to 1 s, but never give up while the session lives: the ordered
                 // channel stalls behind a lost packet, so dropping one would freeze sync.
-                if (now - e.lastSent < Math.Min(1f, 0.1f * e.tries)) continue;
-                (drop ??= new List<ushort>()).Add(kv.Key);
+                // The first retry waits a little longer than one round trip.
+                if (now - e.lastSent < Math.Min(1f, Math.Max(0.25f, 0.1f * e.tries))) continue;
+                (due ??= new List<ushort>()).Add(kv.Key);
             }
-            if (drop == null) return;
-            foreach (var k in drop)
+            if (due == null) return;
+            // Oldest ordered sequence first: the receiver's channel waits on the lowest gap.
+            ushort relOut = _relOut;
+            due.Sort((a, b) => ((ushort)(_pending[a].relSeq - relOut)).CompareTo((ushort)(_pending[b].relSeq - relOut)));
+            int budget = 256;   // bound one frame's burst; the rest goes next frame
+            foreach (var k in due)
             {
+                if (budget-- <= 0) break;
                 var e = _pending[k];
-                Transport.Send(e.data);
-                _pending[k] = (e.data, now, e.tries + 1);
+                _pending.Remove(k);
+                // Re-stamp: a fresh sequence lands inside the peer's ack window (the original
+                // one may be far behind its newest), and the ack fields carry our current view.
+                var dg = (byte[])e.data.Clone();   // the old copy may still sit in a send queue
+                ushort seq = _nextSeq++;
+                byte flags = (byte)(dg[7] | Proto.FlagRetransmit);
+                if (_handshakeComplete) flags |= Proto.FlagRelAck;
+                dg[7] = flags;
+                dg[8] = (byte)seq; dg[9] = (byte)(seq >> 8);
+                dg[10] = (byte)_lastSeenSeq; dg[11] = (byte)(_lastSeenSeq >> 8);
+                dg[12] = (byte)_ackBits; dg[13] = (byte)(_ackBits >> 8); dg[14] = (byte)(_ackBits >> 16); dg[15] = (byte)(_ackBits >> 24);
+                dg[18] = (byte)_relIn; dg[19] = (byte)(_relIn >> 8);
+                ushort ep = ChannelEpoch;
+                dg[20] = (byte)ep; dg[21] = (byte)(ep >> 8);
+                TransportSend(dg, (PacketKind)dg[6]);
+                _pending[seq] = (dg, now, e.tries + 1, e.relSeq);
+                _retransmits++;
             }
         }
 
@@ -672,7 +868,7 @@ namespace DelusionMP.Net
 
     public static class PluginInfo
     {
-        public const string Version = "0.3.5";
+        public const string Version = "0.3.6";
     }
 
     /// <summary>

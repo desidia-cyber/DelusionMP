@@ -368,7 +368,7 @@ namespace DelusionMP.Core
         public static bool BuildTrace;
         public static Il2CppSystem.Object Build(byte[] body)
         {
-            BuildTrace = _builds++ < 300;
+            BuildTrace = Bootstrap.TraceCodec && _builds++ < 300;
             if (BuildTrace) Crumb("BUILD " + Describe(body, 300));
             var r = new Reader(body);
             var o = BuildValue(r, null);

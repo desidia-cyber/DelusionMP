@@ -123,6 +123,7 @@ namespace DelusionMP.Sync
             _pendingBuy = null;
             _factoryDrivenAt.Clear();
             _factorySuspended.Clear();
+            _factoryApplied.Clear();
             _pendingWorldState = -1;
             _worldStateAnnounced = false;
         }
@@ -152,7 +153,7 @@ namespace DelusionMP.Sync
             foreach (var kv in _factoryLast)
             {
                 var w = new Writer();
-                w.U8(MsgFactory).Str(kv.Key).U8(kv.Value.op).U8(kv.Value.state);
+                w.U8(MsgFactory).Str(kv.Key).U8(kv.Value.op).U8(kv.Value.state).Bool(true);   // replay
                 Send(w);
             }
             foreach (var k in _completed) { var w = new Writer(); w.U8(MsgCompletable).Str(k).Bool(true); Send(w); }
@@ -192,7 +193,12 @@ namespace DelusionMP.Sync
                     case MsgTriggerOn: ApplyTrigger(r.Str(), true); break;
                     case MsgTriggerOff: ApplyTrigger(r.Str(), false); break;
                     case MsgTravel: QueueTravel(r.U8(), r.Str()); break;
-                    case MsgFactory: ApplyFactory(r.Str(), r.U8(), r.U8()); break;
+                    case MsgFactory:
+                    {
+                        string fk = r.Str(); byte fop = r.U8(); byte fst = r.U8();
+                        ApplyFactory(fk, fop, fst, r.Remaining > 0 && r.Bool());
+                        break;
+                    }
                     case MsgCompletable: ApplyCompletable(r.Str(), r.Bool()); break;
                     case MsgTrap: ApplyTrap(r.Str()); break;
                     case MsgSmash: ApplySmash(r.Str()); break;
@@ -574,18 +580,32 @@ namespace DelusionMP.Sync
             }
         }
 
-        private static void ApplyFactory(string key, byte op, byte state)
+        // client: the step last applied per factory (a join replay of it is skipped)
+        private static readonly Dictionary<string, (byte op, byte state, int instance)> _factoryApplied =
+            new Dictionary<string, (byte, byte, int)>(StringComparer.Ordinal);
+
+        private static void ApplyFactory(string key, byte op, byte state, bool replay = false)
         {
             if (!IsClient) { _ignored++; return; }
+            // A resync replays the host's last step; restarting the step we are already
+            // running (StopAllCoroutines + MoveStart) jerked the factory back to its start.
+            var f = Find<global::MovingFactory>(key);
+            if (replay && f != null && _factoryApplied.TryGetValue(key, out var cur) && cur.op == op && cur.state == state
+                && cur.instance == f.GetInstanceID()   // not a reloaded copy of it
+                && _factoryDrivenAt.TryGetValue(key, out var drivenAt) && Time.realtimeSinceStartup - drivenAt < FactoryHostTimeout)
+            {
+                _ignored++;
+                return;
+            }
             _factoryDrivenAt[key] = Time.realtimeSinceStartup;
             _factorySuspended.Remove(key);
-            var f = Find<global::MovingFactory>(key);
             if (f == null) { _ignored++; return; }
             LoopGuard.Apply(() =>
             {
                 try
                 {
                     f.StopAllCoroutines();
+                    _factoryApplied[key] = (op, state, f.GetInstanceID());
                     var s = (global::MovingFactory.MoveState)state;
                     switch (op)
                     {
@@ -797,8 +817,10 @@ namespace DelusionMP.Sync
             byte[] body;
             try { body = StateCodec.Encode(state); }
             catch (Exception e) { Log.Debug("shop encode: " + e.Message); return; }
+            // The length prefix is 16-bit: a larger body would corrupt the peer's parse.
+            if (body.Length > WorldMirror.MaxStateBytes) { Log.Warn($"shop state too large to send ({body.Length} B): {key}"); return; }
             var w = new Writer();
-            w.Str(key).U16((ushort)Math.Min(body.Length, ushort.MaxValue)).Bytes(body);
+            w.Str(key).U16((ushort)body.Length).Bytes(body);
             Session.Instance.SendReliableLarge(IsHost ? PacketKind.ObjectState : PacketKind.ObjectRequest, w.ToArray());
             _sent++;
             Log.Info("shop -> peer: " + key);

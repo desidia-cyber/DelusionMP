@@ -285,8 +285,10 @@ namespace DelusionMP.Net
             {
                 api = SteamApi.AttachOrInit(useSpacewar);
                 if (api == null) { error = SteamClosedMessage; return list; }
-                var ev = new SteamEvents();
-                api.Pump(ev);
+                // The friend list is a synchronous query. Pump only when no transport is
+                // running: otherwise this main-thread pump would consume the callbacks the
+                // Steam thread is waiting for (connection changes, lobby results).
+                if (_activeConsumers == 0) api.Pump(new SteamEvents());
                 list = api.GetFriendsInGame();
             }
             catch (Exception e)

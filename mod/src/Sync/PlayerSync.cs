@@ -25,6 +25,7 @@ namespace DelusionMP.Sync
         private static Vector3 _renderLocal;
         private static global::PlayerAnimations _pan;
         private static readonly Dictionary<int, string> _moverKeys = new Dictionary<int, string>();
+        private static readonly Dictionary<int, float> _moverMiss = new Dictionary<int, float>();
         private static Transform _groundMover;
 
         /// <summary>The moving object the player stands on (lift carriage / moving factory),
@@ -238,11 +239,16 @@ namespace DelusionMP.Sync
                 if (pt == null) pt = t.parent;
                 string key = null;
                 int pid = pt.GetInstanceID();
-                if (!_moverKeys.TryGetValue(pid, out key))
+                if (!_moverKeys.TryGetValue(pid, out key)
+                    && !(_moverMiss.TryGetValue(pid, out var missAt) && Time.realtimeSinceStartup - missAt < 2f))
                 {
                     try { key = EnemySync.KeyFor(ObjectRegistry.Instance, pt); } catch { }
                     if (_moverKeys.Count > 256) _moverKeys.Clear();
-                    _moverKeys[pid] = key;
+                    if (_moverMiss.Count > 256) _moverMiss.Clear();
+                    // A miss (registry not built for a freshly streamed region yet) is retried
+                    // shortly; caching it for good left the rider in world space on that object.
+                    if (!string.IsNullOrEmpty(key)) { _moverKeys[pid] = key; _moverMiss.Remove(pid); }
+                    else _moverMiss[pid] = Time.realtimeSinceStartup;
                 }
                 if (!string.IsNullOrEmpty(key) && key.Length < 400)
                 {
@@ -347,8 +353,14 @@ namespace DelusionMP.Sync
             _latest = s;
             _hasLatest = true;
 
-            if (_puppet == null) CreatePuppet();
+            // A failed build is retried every few seconds, not on every packet (20 Hz).
+            if (_puppet == null && Time.realtimeSinceStartup >= _nextPuppetAttempt)
+            {
+                _nextPuppetAttempt = Time.realtimeSinceStartup + 5f;
+                CreatePuppet();
+            }
         }
+        private static float _nextPuppetAttempt;
 
         public static void TickRender()
         {
@@ -558,6 +570,13 @@ namespace DelusionMP.Sync
             return _hasLatest;
         }
 
+        /// <summary>Last peer pose, only if it arrived within <paramref name="maxAge"/> seconds.</summary>
+        public static bool TryFreshPeerPose(float maxAge, out Vector3 pos, out float yaw)
+        {
+            pos = _latest.Pos; yaw = _latest.Yaw;
+            return _hasLatest && Time.realtimeSinceStartup - _latest.ReceivedAt <= maxAge;
+        }
+
         /// <summary>Peer position for spatial voice, with a freshness flag (partner may be away).</summary>
         public static bool TryPeerVoicePose(out Vector3 pos, out bool fresh)
         {
@@ -680,6 +699,14 @@ namespace DelusionMP.Sync
     {
         private static int _lastDay = -1;
         private static int _lastTypeOfDay = -1;
+
+        /// <summary>The clock goes out on change only; a joining (or rejoining) client
+        /// needs it now, not at the next time-of-day change.</summary>
+        public static void ForceResend()
+        {
+            _lastDay = -1;
+            _lastTypeOfDay = -1;
+        }
 
         public static void TickHost()
         {

@@ -38,6 +38,8 @@ namespace DelusionMP.Sync
 
         private static int _sent;
         private static int _oversize;
+        /// <summary>Largest state body sent. Only the rig lowers it, to test the guard.</summary>
+        public static int MaxStateBytes = ushort.MaxValue;
         private static int _applied;
         private static int _rejected;
         private static string _lastReject = "";
@@ -109,9 +111,14 @@ namespace DelusionMP.Sync
         /// <summary>Client: the session (re)started - re-baseline everything.</summary>
         private static bool _firstPass = true;
 
+        // client: when an object was first seen at its default (null) state
+        private static readonly Dictionary<string, float> _nullSince = new Dictionary<string, float>(StringComparer.Ordinal);
+        private const float NullSettleSeconds = 5f;
+
         public static void OnClientConnected()
         {
             _firstPass = true;
+            _nullSince.Clear();
             _hashes.Clear();
             _typed.Clear();
             _quietUntil.Clear();
@@ -240,8 +247,8 @@ namespace DelusionMP.Sync
                 if (state == null)
                 {
                     unnamed++;
-                    if (!_hashes.ContainsKey(key)) _hashes[key] = NullHash;
-                    else if (_hashes[key] != NullHash) _hashes[key] = NullHash;
+                    if (!_hashes.ContainsKey(key)) { _hashes[key] = NullHash; _nullSince[key] = Time.realtimeSinceStartup; }
+                    else if (_hashes[key] != NullHash) { _hashes[key] = NullHash; _nullSince[key] = Time.realtimeSinceStartup; }   // re-streamed
                     return;
                 }
 
@@ -272,11 +279,18 @@ namespace DelusionMP.Sync
                     // Client: first sight is a baseline; a peer-written object settling is
                     // not a player action; only genuine local changes are forwarded.
                     if (!known) { _newSightings++; return; }
+                    // Seen at null only moments ago: the region is still streaming in and the
+                    // game is restoring this player's own saved state into it - a baseline,
+                    // not an action (forwarded, it overwrote the host's state).
+                    if (old == NullHash && _nullSince.TryGetValue(key, out var ns) && Time.realtimeSinceStartup - ns < NullSettleSeconds)
+                        return;
                     if (IsQuiet(key) || !ShouldForward(key)) return;
                 }
 
+                // The length prefix is 16-bit: a larger body would corrupt the peer's parse.
+                if (body.Length > MaxStateBytes) { _oversize++; Log.Warn($"mirror: state too large to send ({body.Length} B): {key}"); return; }
                 var w = new Writer();
-                w.Str(key).U16((ushort)Math.Min(body.Length, ushort.MaxValue));
+                w.Str(key).U16((ushort)body.Length);
                 w.Bytes(body);
                 var payload = w.ToArray();
                 if (payload.Length > Proto.MaxPayload) _oversize++;

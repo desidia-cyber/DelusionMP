@@ -16,10 +16,12 @@ namespace DelusionMP.Core
         public static readonly byte[] Magic = { (byte)'D', (byte)'D', (byte)'M', (byte)'P' };
 
         /// Bump on any wire-incompatible change to the header or body layout.
-        public const ushort Version = 1;
+        /// v2: the header carries a cumulative ack of the reliable-ordered channel.
+        public const ushort Version = 2;
 
-        /// Fixed header size in bytes: magic(4) ver(2) kind(1) flags(1) seq(2) ack(2) ackBits(4) len(2).
-        public const int HeaderLen = 18;
+        /// Fixed header size in bytes: magic(4) ver(2) kind(1) flags(1) seq(2) ack(2) ackBits(4) len(2)
+        /// relAck(2) epoch(2).
+        public const int HeaderLen = 22;
 
         /// Maximum payload accepted from a peer.
         public const int MaxPayload = 1200;
@@ -36,6 +38,8 @@ namespace DelusionMP.Core
         public const byte FlagReliable = 1 << 2;
         public const byte FlagRetransmit = 1 << 3;
         public const byte FlagFragLast = 1 << 4;
+        /// <summary>RelAck/Epoch are valid: the sender's reliable channel is up.</summary>
+        public const byte FlagRelAck = 1 << 5;
     }
 
     public enum PacketKind : byte
@@ -99,6 +103,10 @@ namespace DelusionMP.Core
         public ushort Ack;
         public uint AckBits;
         public ushort PayloadLen;
+        /// <summary>The sender has delivered every reliable packet below this ordered sequence.</summary>
+        public ushort RelAck;
+        /// <summary>Low 16 bits of the channel epoch (the client's nonce) RelAck refers to.</summary>
+        public ushort Epoch;
 
         public bool HasFlag(byte f) => (Flags & f) != 0;
 
@@ -113,6 +121,8 @@ namespace DelusionMP.Core
             BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(10), Ack);
             BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(12), AckBits);
             BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(16), PayloadLen);
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(18), RelAck);
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(20), Epoch);
             return buf;
         }
 
@@ -130,7 +140,11 @@ namespace DelusionMP.Core
             header.Ack = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(10));
             header.AckBits = BinaryPrimitives.ReadUInt32LittleEndian(src.Slice(12));
             header.PayloadLen = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(16));
-            return header.PayloadLen <= Proto.MaxPayload + Proto.ReliableOverhead;
+            header.RelAck = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(18));
+            header.Epoch = BinaryPrimitives.ReadUInt16LittleEndian(src.Slice(20));
+            if (header.PayloadLen > Proto.MaxPayload + Proto.ReliableOverhead) return false;
+            // A datagram shorter than its header claims is malformed (truncated in transit).
+            return src.Length >= Proto.HeaderLen + header.PayloadLen;
         }
     }
 

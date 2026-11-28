@@ -109,6 +109,15 @@ namespace DelusionMP.Sync
         private static readonly Dictionary<string, (bool on, bool objectsOnly)> _scriptTriggers = new Dictionary<string, (bool, bool)>(StringComparer.Ordinal);
         private static readonly HashSet<string> _proxTriggers = new HashSet<string>(StringComparer.Ordinal);
 
+        // "kind|key" -> instance id of the object the remembered state was put on. A save load
+        // or a re-streamed region makes new objects, which a replay must still reach.
+        private static readonly Dictionary<string, int> _appliedTo = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        private static void Remember(byte kind, string key, Component c) => _appliedTo[kind + "|" + key] = c.GetInstanceID();
+
+        private static bool HoldsState(byte kind, string key, Component c) =>
+            c != null && _appliedTo.TryGetValue(kind + "|" + key, out var id) && id == c.GetInstanceID();
+
         // Skiff host-driven tracking on client.
         private static readonly Dictionary<string, float> _skiffDrivenAt = new Dictionary<string, float>(StringComparer.Ordinal);
         private const float SkiffHostTimeout = 25f;
@@ -130,6 +139,7 @@ namespace DelusionMP.Sync
                 _skullDoors.Clear();
                 _scriptTriggers.Clear();
                 _proxTriggers.Clear();
+                _appliedTo.Clear();
             }
             _skiffDrivenAt.Clear();
             _pending.Clear();
@@ -139,18 +149,20 @@ namespace DelusionMP.Sync
         public static void SendJoinState()
         {
             if (!Connected || !IsHost) return;
+            // Replays carry a trailing flag: a receiver already in that state skips them, so a
+            // resync never re-runs a lift animation, a wyrm landing or a scripted trigger.
             foreach (var kv in _skiffLast)
                 Send(new Writer().U8(MsgSkiffState).Str(kv.Key).U8(kv.Value.state).Bool(kv.Value.startedAtA));
             foreach (var kv in _fortressLast)
-                Send(new Writer().U8(MsgFortressLift).Str(kv.Key).U8(kv.Value));
+                Send(new Writer().U8(MsgFortressLift).Str(kv.Key).U8(kv.Value).Bool(true));
             foreach (var kv in _velaDone)
                 Send(new Writer().U8(MsgVelaUnderlands).Str(kv.Key).U8(kv.Value));
             foreach (var kv in _wyrmState)
-                Send(new Writer().U8(MsgCryptWyrm).Str(kv.Key).Bool(kv.Value));
+                Send(new Writer().U8(MsgCryptWyrm).Str(kv.Key).Bool(kv.Value).Bool(true));
             foreach (var k in _skullDoors)
                 Send(new Writer().U8(MsgCrystalDoor).Str(k));
             foreach (var kv in _scriptTriggers)
-                Send(new Writer().U8(MsgTriggerScript).Str(kv.Key).Bool(kv.Value.on).Bool(kv.Value.objectsOnly));
+                Send(new Writer().U8(MsgTriggerScript).Str(kv.Key).Bool(kv.Value.on).Bool(kv.Value.objectsOnly).Bool(true));
             foreach (var k in _proxTriggers)
                 Send(new Writer().U8(MsgProximityTrig).Str(k));
         }
@@ -238,8 +250,12 @@ namespace DelusionMP.Sync
                     {
                         string key = r.Str();
                         byte op = r.U8();
-                        _fortressLast[key] = op;
+                        bool replay = r.Remaining > 0 && r.Bool();
                         var fl = Find<global::VelaFortressLift>(key);
+                        if (replay && queueIfMissing && _fortressLast.TryGetValue(key, out var prevOp) && prevOp == op
+                            && HoldsState(MsgFortressLift, key, fl))
+                            return true;   // already in that state here
+                        _fortressLast[key] = op;
                         if (fl == null) { QueueIf(queueIfMissing, payload); return false; }
                         float now = Time.realtimeSinceStartup;
                         if (_fortressRecent.TryGetValue(key, out var rec) && rec.op == op && now - rec.at < 5f)
@@ -316,8 +332,12 @@ namespace DelusionMP.Sync
                     {
                         string key = r.Str();
                         bool on = r.Bool();
-                        _wyrmState[key] = on;
+                        bool replay = r.Remaining > 0 && r.Bool();
                         var cw = Find<global::CryptWyrm>(key);
+                        if (replay && queueIfMissing && _wyrmState.TryGetValue(key, out var prevOn) && prevOn == on
+                            && HoldsState(MsgCryptWyrm, key, cw))
+                            return true;   // already in that state here
+                        _wyrmState[key] = on;
                         if (cw == null) { QueueIf(queueIfMissing, payload); return false; }
                         LoopGuard.Apply(() =>
                         {
@@ -407,8 +427,12 @@ namespace DelusionMP.Sync
                         string key = r.Str();
                         bool on = r.Bool();
                         bool objectsOnly = r.Bool();
-                        _scriptTriggers[key] = (on, objectsOnly);
+                        bool replay = r.Remaining > 0 && r.Bool();
                         var ts = Find<global::TriggerWithScript>(key);
+                        if (replay && queueIfMissing && _scriptTriggers.TryGetValue(key, out var prevTs) && prevTs.on == on && prevTs.objectsOnly == objectsOnly
+                            && HoldsState(MsgTriggerScript, key, ts))
+                            return true;   // already in that state here
+                        _scriptTriggers[key] = (on, objectsOnly);
                         if (ts == null) { QueueIf(queueIfMissing, payload); return false; }
                         LoopGuard.Apply(() =>
                         {
@@ -508,9 +532,24 @@ namespace DelusionMP.Sync
 
         private static void QueueIf(bool queue, byte[] payload)
         {
-            if (!queue || _pending.Count >= 128) return;
+            if (!queue) return;
+            // One entry per object: a newer message for it replaces the queued one (a later
+            // "off" must not be overtaken by an older "on", and repeated replays must not
+            // fill the queue and push out other objects' events).
+            string id = PendingId(payload);
+            if (id != null)
+                for (int i = 0; i < _pending.Count; i++)
+                    if (PendingId(_pending[i]) == id) { _pending[i] = payload; return; }
+            if (_pending.Count >= 128) return;
             _pending.Add(payload);
             _pendingCount = _pending.Count;
+        }
+
+        /// <summary>kind + object key of a queued message (every queued kind starts with them).</summary>
+        private static string PendingId(byte[] payload)
+        {
+            try { var r = new Reader(payload); byte k = r.U8(); return k + "|" + r.Str(); }
+            catch { return null; }
         }
 
         // ---------------- outbound hooks ----------------
@@ -550,6 +589,7 @@ namespace DelusionMP.Sync
             var key = Key(fl);
             if (key == null) return;
             _fortressLast[key] = op;
+            Remember(MsgFortressLift, key, fl);
             if (!CanSend) return;
             float now = Time.realtimeSinceStartup;
             if (_fortressRecent.TryGetValue(key, out var rec) && rec.op == op && now - rec.at < 5f)
@@ -594,6 +634,7 @@ namespace DelusionMP.Sync
             var key = Key(cw);
             if (key == null) return;
             _wyrmState[key] = on;
+            Remember(MsgCryptWyrm, key, cw);
             if (!CanSend) return;
             Send(new Writer().U8(MsgCryptWyrm).Str(key).Bool(on));
         }
@@ -642,6 +683,7 @@ namespace DelusionMP.Sync
             var key = Key(ts);
             if (key == null) return;
             _scriptTriggers[key] = (on, objectsOnly);
+            Remember(MsgTriggerScript, key, ts);
             if (!CanSend) return;
             Send(new Writer().U8(MsgTriggerScript).Str(key).Bool(on).Bool(objectsOnly));
         }

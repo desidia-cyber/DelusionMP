@@ -31,7 +31,7 @@ namespace DelusionMP.Sync
         public static bool RespawnAtPartner = true;
 
         public const string StackFact = "ddmpDeathStacks";
-        private const byte MsgDown = 0, MsgUp = 1;
+        private const byte MsgDown = 0, MsgUp = 1, MsgWipe = 2;
 
         private static bool _localDown, _peerDown;
         public static bool LocalDown => _localDown;
@@ -42,6 +42,7 @@ namespace DelusionMP.Sync
         private static bool _bypassRespawn;
         internal static bool BypassSpawners;
         private static int _stacks = -1;
+        private static IntPtr _stacksFacts;   // the fact map _stacks was read from
         private static int _wipes, _singles;
 
         public static string Stats =>
@@ -57,8 +58,15 @@ namespace DelusionMP.Sync
             {
                 if (_stacks < 0)
                 {
-                    _stacks = 0;
-                    try { var f = GameRefs.Facts; if (f != null && f.GetFact(StackFact, out int v)) _stacks = Mathf.Clamp(v, 0, MaxStacks); } catch { }
+                    global::FactDB f = null;
+                    try { f = GameRefs.Facts; } catch { }
+                    // No fact map yet (menu, loading): nothing to cache - a 0 cached now would
+                    // hide the save's stacks once it loads.
+                    if (f == null) return 0;
+                    int n = 0;
+                    try { if (f.GetFact(StackFact, out int v)) n = Mathf.Clamp(v, 0, MaxStacks); } catch { }
+                    _stacks = n;
+                    _stacksFacts = f.Pointer;
                 }
                 return _stacks;
             }
@@ -89,6 +97,11 @@ namespace DelusionMP.Sync
             _nextCache = Time.realtimeSinceStartup + 2f;
             try
             {
+                // Loading a save replaces the fact map: the cached stack count belongs to the
+                // previous save (written into the new one by the next SetStacks otherwise).
+                IntPtr fp = IntPtr.Zero;
+                try { fp = GameRefs.Facts?.Pointer ?? IntPtr.Zero; } catch { }
+                if (_stacks >= 0 && fp != _stacksFacts) _stacks = -1;
                 var cs = GameRefs.Stats;
                 _hp = cs?.maxHealth?.Pointer ?? IntPtr.Zero;
                 _mp = cs?.maxMana?.Pointer ?? IntPtr.Zero;
@@ -129,7 +142,7 @@ namespace DelusionMP.Sync
             var w = new Writer();
             w.U8(MsgDown);
             Session.Instance.SendReliable(PacketKind.CoopDeath, w.ToArray());
-            if (_peerDown) BeginWipe("both down");
+            if (_peerDown) HostBeginWipe("both down");   // a client waits for the host's verdict
             else { _singles++; Log.Info("coop death: down while the partner is up"); }
         }
 
@@ -150,7 +163,14 @@ namespace DelusionMP.Sync
             bool wasWipe = _wipeEpisode;
             _localDown = false;
             _respawnDue = -1f;
-            if (!Connected) return;
+            if (!Connected)
+            {
+                // The partner left mid-episode: nothing to coordinate any more. A wipe flag
+                // left set made every later death respawn at once and clear the stacks.
+                _wipeEpisode = false;
+                _peerDown = false;
+                return;
+            }
             var w = new Writer();
             w.U8(MsgUp);
             Session.Instance.SendReliable(PacketKind.CoopDeath, w.ToArray());
@@ -161,6 +181,7 @@ namespace DelusionMP.Sync
             }
             else if (Enabled)
             {
+                _singleRespawnAt = Time.realtimeSinceStartup;
                 SetStacks(Stacks + 1, "died while the partner was up");
                 if (RespawnAtPartner) MoveToPartner();
             }
@@ -169,7 +190,9 @@ namespace DelusionMP.Sync
 
         private static void MoveToPartner()
         {
-            if (!PlayerSync.TryPeerPose(out var pos, out float yaw)) return;
+            // Only a live pose: a partner who went quiet (loading, another region) left a
+            // stale one, and the game's own respawn point is the better place then.
+            if (!PlayerSync.TryFreshPeerPose(3f, out var pos, out float yaw)) return;
             try
             {
                 var tmp = new GameObject("DelusionMP_RespawnAtPartner");
@@ -180,6 +203,21 @@ namespace DelusionMP.Sync
                 Log.Info("coop death: respawned next to the partner");
             }
             catch (Exception e) { Log.Warn("respawn at partner: " + e.Message); }
+        }
+
+        private static bool IsHost => Session.Instance?.Role == SessionRole.Host;
+        private static float _singleRespawnAt = -100f;
+
+        /// <summary>Host only decides that a party wiped. Each side judging for itself let one
+        /// player's "up" cross the other's "down": a wipe on one machine, a single death on
+        /// the other.</summary>
+        private static void HostBeginWipe(string why)
+        {
+            if (!IsHost || _wipeEpisode) return;
+            var w = new Writer();
+            w.U8(MsgWipe);
+            Session.Instance.SendReliable(PacketKind.CoopDeath, w.ToArray());
+            BeginWipe(why);
         }
 
         private static void BeginWipe(string why)
@@ -218,7 +256,19 @@ namespace DelusionMP.Sync
             if (kind == MsgDown)
             {
                 _peerDown = true;
-                if (_localDown) BeginWipe("partner went down too");
+                if (_localDown) HostBeginWipe("partner went down too");
+            }
+            else if (kind == MsgWipe && !IsHost)
+            {
+                if (_localDown) BeginWipe("both down (host)");
+                else if (Time.realtimeSinceStartup - _singleRespawnAt < 10f)
+                {
+                    // We got up just before the host's verdict arrived: settle as a wipe.
+                    _singleRespawnAt = -100f;
+                    _wipes++;
+                    EnemySync.ForgetAllHealth();
+                    SetStacks(0, "party wipe - the reset is the price");
+                }
             }
             else if (kind == MsgUp)
             {
@@ -241,7 +291,11 @@ namespace DelusionMP.Sync
                 catch (Exception e) { Log.Warn("held respawn: " + e.Message); }
                 finally { _bypassRespawn = false; }
             }
-            if (!Connected) { _peerDown = false; }
+            if (!Connected)
+            {
+                _peerDown = false;
+                if (!_localDown) _wipeEpisode = false;
+            }
         }
 
         /// <summary>A real rest in a bed (local).</summary>

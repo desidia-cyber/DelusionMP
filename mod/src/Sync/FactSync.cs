@@ -158,6 +158,23 @@ namespace DelusionMP.Sync
         /// game reacts exactly as if the host had done it (and the change re-broadcasts).</summary>
         public static void ApplyRequest(byte[] payload)
         {
+            // A host at the menu or loading has no story to write into yet (a save load
+            // replaces the fact map): hold the write until it is in the world.
+            if (!GameRefs.InWorld || _deferredRequests.Count > 0)
+            {
+                if (_deferredRequests.Count < 512) _deferredRequests.Enqueue(payload);
+                return;
+            }
+            ApplyRequestNow(payload);
+        }
+
+        private static readonly Queue<byte[]> _deferredRequests = new Queue<byte[]>();
+
+        /// <summary>The channel was reset: held writes belong to the old session.</summary>
+        public static void DropDeferredRequests() => _deferredRequests.Clear();
+
+        private static void ApplyRequestNow(byte[] payload)
+        {
             var r = new Reader(payload);
             int n = r.U8();
             var facts = GameRefs.Facts;
@@ -223,6 +240,12 @@ namespace DelusionMP.Sync
         /// <summary>Packs queued fact changes into one FactDelta datagram.</summary>
         public static void Flush()
         {
+            if (_deferredRequests.Count > 0 && GameRefs.InWorld && Session.Instance?.Role == SessionRole.Host)
+                while (_deferredRequests.Count > 0)
+                {
+                    try { ApplyRequestNow(_deferredRequests.Dequeue()); }
+                    catch (Exception e) { Log.Warn("deferred fact request: " + e.Message); }
+                }
             FlushRequests();
             if (_pending.Count == 0) return;
             if (Session.Instance?.Role != SessionRole.Host) { _pending.Clear(); return; }

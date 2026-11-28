@@ -109,6 +109,43 @@ namespace DelusionMP.Core
             catch (Exception e) { Emit($"SCAN {_scanIdx} load failed: {e.Message}"); }
         }
 
+        private static List<T> Loaded<T>() where T : Component
+        {
+            var list = new List<T>();
+            foreach (var x in Resources.FindObjectsOfTypeAll<T>())
+                if (x != null && x.gameObject.scene.IsValid()) list.Add(x);
+            list.Sort((a, b) => string.CompareOrdinal(ObjectRegistry.HierarchyPath(a.transform), ObjectRegistry.HierarchyPath(b.transform)));
+            return list;
+        }
+
+        private static IEnumerable<string> ScriptedDebug(string[] parts)
+        {
+            var o = new List<string>();
+            string type = parts.Length > 1 ? parts[1] : "list";
+            int i = parts.Length > 2 ? int.Parse(parts[2]) : 0;
+            string op = parts.Length > 3 ? parts[3] : "on";
+            var fac = Loaded<global::MovingFactory>();
+            var fort = Loaded<global::VelaFortressLift>();
+            var wyrm = Loaded<global::CryptWyrm>();
+            var trig = Loaded<global::TriggerWithScript>();
+            if (type == "list")
+            {
+                for (int k = 0; k < fac.Count; k++) o.Add($"SC factory {k} {fac[k].name} active={fac[k].gameObject.activeInHierarchy} state={fac[k].currentMoveState}");
+                for (int k = 0; k < fort.Count; k++) o.Add($"SC fortress {k} {fort[k].name} active={fort[k].gameObject.activeInHierarchy}");
+                for (int k = 0; k < wyrm.Count; k++) o.Add($"SC wyrm {k} {wyrm[k].name} id={wyrm[k].GetInstanceID()} scene={wyrm[k].gameObject.scene.name} active={wyrm[k].gameObject.activeInHierarchy}");
+                for (int k = 0; k < trig.Count; k++) o.Add($"SC trig {k} {trig[k].name} id={trig[k].GetInstanceID()} scene={trig[k].gameObject.scene.name} active={trig[k].gameObject.activeInHierarchy}");
+            }
+            else if (type == "factory") fac[i].StartPause();
+            else if (type == "fortress")
+            {
+                if (op == "0") fort[i].ActivateObject(); else if (op == "3") fort[i].CinematicAnimComplete(); else o.Add("SC ERR fortress op 0|3");
+            }
+            else if (type == "wyrm") { if (op == "on") wyrm[i].Activate(); else wyrm[i].Deactivate(); }
+            else if (type == "trig") { if (op == "on") trig[i].Activate(false, false); else trig[i].Deactivate(); }
+            o.Add($"SC done scripted({ScriptedScenesSync.Stats}) world({WorldEventsSync.Stats})");
+            return o;
+        }
+
         private static void ScanReport(UnityEngine.SceneManagement.Scene sc)
         {
             int shops = 0, traps = 0, comps = 0, facs = 0;
@@ -780,6 +817,26 @@ namespace DelusionMP.Core
                     int idx = int.Parse(parts[1]);
                     UnityEngine.SceneManagement.SceneManager.LoadSceneAsync(idx, UnityEngine.SceneManagement.LoadSceneMode.Additive);
                     Emit("LOADSCENE " + idx);
+                    break;
+                }
+                case "reload":
+                {
+                    // Reload the world through the game's own fade-and-load: every scene object is new.
+                    GameRefs.Save?.Load();
+                    global::DelusionSceneControl.Instance?.FadeAndLoadScene("DelusionMain");
+                    Emit("RELOAD requested");
+                    break;
+                }
+                case "tomenu":
+                {
+                    global::DelusionSceneControl.Instance?.FadeAndLoadScene("DelusionMenu");
+                    Emit("TOMENU requested");
+                    break;
+                }
+                case "unloadscene":
+                {
+                    UnityEngine.SceneManagement.SceneManager.UnloadSceneAsync(int.Parse(parts[1]));
+                    Emit("UNLOADSCENE " + parts[1]);
                     break;
                 }
                 case "factory":
@@ -1887,6 +1944,65 @@ namespace DelusionMP.Core
                 {
                     var (h, n) = WorldMirror.StateHash();
                     Emit($"STATEHASH {h:X16} count={n}");
+                    break;
+                }
+                case "netstats":
+                {
+                    Emit($"NETSTATS {Net.Session.Instance.NetStats} role={Net.Session.Instance.Role} connected={Net.Session.Instance.Connected} {DialogueSync.GiftStats}");
+                    break;
+                }
+                case "leave":
+                {
+                    // Session-level leave (the menu's Stop does the same), keeping the process up.
+                    Net.Session.Instance.Close();
+                    Emit("LEAVE");
+                    break;
+                }
+                case "rejoin":
+                {
+                    // Rig client: join the CLI-configured host again.
+                    Net.Session.Instance.Join(new Net.UdpTransport().Configure(Bootstrap.Port + 1, Bootstrap.HostAddress, Bootstrap.Port));
+                    Emit("REJOIN");
+                    break;
+                }
+                case "netsim":
+                {
+                    // netsim drop <n> [PacketKind] | netsim loss <0..1> | netsim off
+                    string sub = parts.Length > 1 ? parts[1] : "off";
+                    if (sub == "drop")
+                    {
+                        Net.Session.SimDropKind = parts.Length > 3 ? (PacketKind?)Enum.Parse(typeof(PacketKind), parts[3], true) : null;
+                        Net.Session.SimDropNext = int.Parse(parts[2]);
+                    }
+                    else if (sub == "loss") Net.Session.SimLoss = float.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture);
+                    else { Net.Session.SimDropNext = 0; Net.Session.SimLoss = 0f; }
+                    Emit($"NETSIM drop={Net.Session.SimDropNext} kind={Net.Session.SimDropKind} loss={Net.Session.SimLoss}");
+                    break;
+                }
+                case "statelimit":
+                {
+                    // statelimit <bytes|off> : lower the 64 KB state-size guard to exercise it.
+                    WorldMirror.MaxStateBytes = parts.Length > 1 && int.TryParse(parts[1], out int lim) ? lim : ushort.MaxValue;
+                    Emit("STATELIMIT " + WorldMirror.MaxStateBytes);
+                    break;
+                }
+                case "blob":
+                {
+                    // blob <bytes> : a state message of that body size for an object nobody has -
+                    // checks that the largest sizes fragment, arrive whole and parse.
+                    int size = Math.Min(int.Parse(parts[1]), ushort.MaxValue);
+                    var bw = new Writer();
+                    bw.Str("DDMP_BLOB_" + size).U16((ushort)size).Bytes(new byte[size]);
+                    var sess = Net.Session.Instance;
+                    sess.SendReliableLarge(sess.Role == Net.SessionRole.Host ? PacketKind.ObjectState : PacketKind.ObjectRequest, bw.ToArray());
+                    Emit($"BLOB sent {size}");
+                    break;
+                }
+                case "sc":
+                {
+                    // sc list | sc <factory|fortress|wyrm|trig> <index> <on|off|op> : the scripted
+                    // objects in memory, driven through the game's own methods (hooks fire).
+                    foreach (var l in ScriptedDebug(parts)) Emit(l);
                     break;
                 }
                 case "resync":

@@ -37,6 +37,7 @@ namespace DelusionMP.Sync
         private static bool _bypass;
         private static global::AirshipWheel _pendingWheel;
         private static float _lastRemoteState = -10f;
+        private const float RemotePilotTimeout = 10f;
         private static bool _remotePiloted;     // the peer is flying it right now
         private static float _nextSend;
         private static bool _implicitWarp;
@@ -239,7 +240,14 @@ namespace DelusionMP.Sync
             if (ship == null) return;
             if (_localPilot) return;                       // we fly it; ignore stale echoes
             if (IsHost && !piloted && !_remotePiloted) return;   // host owns it at rest
-            if (piloted) { _remotePiloted = true; _lastRemoteState = Time.realtimeSinceStartup; }
+            if (piloted)
+            {
+                _remotePiloted = true;
+                _lastRemoteState = Time.realtimeSinceStartup;
+                // The stream came back after a silence that released the lock: the client
+                // still holds the helm, so the host must not take it.
+                if (IsHost) _lock = LockClient;
+            }
 
             _a = _haveSample ? _b : new Sample { Pos = pos, Rot = rot, Roll = roll, T = Time.realtimeSinceStartup };
             _b = new Sample { Pos = pos, Rot = rot, Roll = roll, T = Time.realtimeSinceStartup };
@@ -355,14 +363,17 @@ namespace DelusionMP.Sync
             {
                 if (_aboard) Disembark();
                 _remotePiloted = false;
+                // The partner left holding the helm: the host keeps running, so free it.
+                if (_lock == LockClient) _lock = LockNone;
                 return;
             }
             var ship = Ship;
             if (ship == null) return;
             float now = Time.realtimeSinceStartup;
 
-            // The pilot vanished (disconnect, crash): stop following.
-            if (_remotePiloted && now - _lastRemoteState > 3f)
+            // The pilot vanished (disconnect, crash): stop following. Generous: a pilot's
+            // region load or hitch pauses its stream for seconds while it still flies.
+            if (_remotePiloted && now - _lastRemoteState > RemotePilotTimeout)
             {
                 _remotePiloted = false;
                 if (IsHost && _lock == LockClient) _lock = LockNone;
@@ -500,8 +511,15 @@ namespace DelusionMP.Sync
     [HarmonyPatch(typeof(global::AirshipController), nameof(global::AirshipController.Use))]
     internal static class Patch_Airship_Use
     {
-        [HarmonyPrefix] static bool Prefix() => !AirshipSync.RemotePiloted;
-        [HarmonyPostfix] static void Postfix() => AirshipSync.OnUse();
+        // Harmony runs postfixes even when the prefix skipped the original: only a Use that
+        // really ran takes the helm (otherwise both machines became the ship's authority).
+        [HarmonyPrefix]
+        static bool Prefix(out bool __state)
+        {
+            __state = !AirshipSync.RemotePiloted;
+            return __state;
+        }
+        [HarmonyPostfix] static void Postfix(bool __state) { if (__state) AirshipSync.OnUse(); }
     }
 
     [HarmonyPatch(typeof(global::AirshipController), nameof(global::AirshipController.StopUsing))]

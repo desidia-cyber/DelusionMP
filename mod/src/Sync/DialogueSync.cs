@@ -208,16 +208,48 @@ namespace DelusionMP.Sync
         // quest that later checks for the item can never soft-lock the partner who didn't
         // do the talking. Items the player hands to an NPC stay with that player.
 
-        private static int _giftsSent, _giftsApplied;
-        public static string GiftStats => $"giftsSent={_giftsSent} giftsApplied={_giftsApplied}";
+        private static int _giftsSent, _giftsApplied, _giftsDuplicate;
+        public static string GiftStats => $"giftsSent={_giftsSent} giftsApplied={_giftsApplied} giftsDuplicate={_giftsDuplicate} giftsHeld={_heldGifts.Count}";
+
+        // A partner's gift that cannot be given yet: no inventory (loading), or we are in our
+        // own copy of the same conversation and are about to receive it ourselves.
+        private sealed class Gift
+        {
+            public string Item;      // null = coin
+            public int Amount, Quality;
+            public string Tree;      // the partner's conversation ("" outside one)
+            public float At;
+            public string Signature => Tree + "|" + (Item ?? "$coin") + "|" + Amount;
+        }
+
+        private static readonly List<Gift> _heldGifts = new List<Gift>();
+        private static readonly Dictionary<string, float> _ownGifts = new Dictionary<string, float>(StringComparer.Ordinal);
+        private const float SameGiftWindow = 30f;
+
+        /// <summary>The conversation the local player is having themselves ("" if none).</summary>
+        private static string OwnTree()
+        {
+            if (_spectating) return "";
+            try
+            {
+                var c = Ctrl;
+                var mgr = GameRefs.Manager;
+                if (c == null || c.currentNode == null || c.tree == null) return "";
+                if (mgr == null || mgr.CurrentGameState != global::DelusionManager.GameState.SPEECH) return "";
+                return c.tree.name ?? "";
+            }
+            catch { return ""; }
+        }
 
         internal static void OnGiveItem(string itemID, int amount, int quality)
         {
             var s = Session.Instance;
             if (s == null || !s.Connected || LoopGuard.ApplyingRemote || _spectating) return;
             if (string.IsNullOrEmpty(itemID) || amount <= 0) return;
+            string tree = OwnTree();
+            if (tree.Length > 0) _ownGifts[new Gift { Tree = tree, Item = itemID, Amount = amount }.Signature] = Time.realtimeSinceStartup;
             var w = new Writer();
-            w.U8(MsgGiftItem).Str(itemID).I32(amount).I32(quality);
+            w.U8(MsgGiftItem).Str(itemID).I32(amount).I32(quality).Str(tree);
             s.SendReliable(PacketKind.Dialogue, w.ToArray());
             _giftsSent++;
             Log.Info($"gift -> partner: {itemID} x{amount} q{quality}");
@@ -228,10 +260,56 @@ namespace DelusionMP.Sync
             var s = Session.Instance;
             if (s == null || !s.Connected || LoopGuard.ApplyingRemote || _spectating) return;
             if (!int.TryParse(amt, out int n) || n <= 0) return;   // only rewards are shared
+            string tree = OwnTree();
+            if (tree.Length > 0) _ownGifts[new Gift { Tree = tree, Amount = n }.Signature] = Time.realtimeSinceStartup;
             var w = new Writer();
-            w.U8(MsgGiftCoin).I32(n);
+            w.U8(MsgGiftCoin).I32(n).Str(tree);
             s.SendReliable(PacketKind.Dialogue, w.ToArray());
             _giftsSent++;
+        }
+
+        private static void ReceiveGift(Gift g)
+        {
+            g.At = Time.realtimeSinceStartup;
+            if (!TryGive(g) && _heldGifts.Count < 64) _heldGifts.Add(g);
+        }
+
+        /// <summary>False = keep it for later.</summary>
+        private static bool TryGive(Gift g)
+        {
+            if (g.Tree.Length > 0)
+            {
+                // Both talked to the same character: each gets the reward once, from their own
+                // conversation if it hands it out, from the partner's gift otherwise.
+                if (_ownGifts.TryGetValue(g.Signature, out var at) && at >= g.At - SameGiftWindow)
+                {
+                    _ownGifts.Remove(g.Signature);
+                    _giftsDuplicate++;
+                    Log.Info($"gift <- partner: {g.Item ?? "coin"} x{g.Amount} skipped (our own conversation gave it)");
+                    return true;
+                }
+                if (OwnTree() == g.Tree) return false;
+            }
+            if (!GameRefs.InWorld) return false;
+            if (g.Item == null)
+            {
+                if (global::DelusionStats.Instance == null) return false;
+                ApplyGiftCoin(g.Amount);
+                return true;
+            }
+            if (GameRefs.Inventory == null) return false;
+            ApplyGiftItem(g.Item, g.Amount, g.Quality);
+            return true;
+        }
+
+        private static float _nextGiftCheck;
+
+        private static void GiftTick()
+        {
+            if (_heldGifts.Count == 0 || Time.realtimeSinceStartup < _nextGiftCheck) return;
+            _nextGiftCheck = Time.realtimeSinceStartup + 0.5f;
+            for (int i = 0; i < _heldGifts.Count; i++)
+                if (TryGive(_heldGifts[i])) _heldGifts.RemoveAt(i--);
         }
 
         private static void ApplyGiftItem(string itemID, int amount, int quality)
@@ -290,8 +368,8 @@ namespace DelusionMP.Sync
                     case MsgChoice: ApplyChoice(r.I32()); break;
                     case MsgCharm: ApplyCharm(r.Bool(), r.Bool(), r.Bool(), r.I32()); break;
                     case MsgEnd: ApplyEnd(); break;
-                    case MsgGiftItem: ApplyGiftItem(r.Str(), r.I32(), r.I32()); break;
-                    case MsgGiftCoin: ApplyGiftCoin(r.I32()); break;
+                    case MsgGiftItem: ReceiveGift(new Gift { Item = r.Str(), Amount = r.I32(), Quality = r.I32(), Tree = r.Str() }); break;
+                    case MsgGiftCoin: ReceiveGift(new Gift { Amount = r.I32(), Tree = r.Str() }); break;
                     case MsgPage: ApplyPage(r.I32(), r.I32(), r.Str()); break;
                     case MsgProxTrigger: ApplyProxTrigger(r.Str()); break;
                     case MsgNpcAction: ApplyNpcAction(r.Str(), r.U8(), r.Str()); break;
@@ -593,6 +671,7 @@ namespace DelusionMP.Sync
         public static void Tick()
         {
             DriverTick();
+            GiftTick();
             if (!_spectating) return;
             var s = Session.Instance;
             bool lost = s == null || !s.Connected;
